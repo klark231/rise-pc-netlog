@@ -266,7 +266,7 @@ class Helper:
 
     def _run(self):
         d = self.d
-        self.log("helper running on 127.0.0.1:%d, server %s:%d" % ((d.sock.getsockname()[1],) + tuple(d.server)))
+        self.log("helper running on 127.0.0.1:%d, server %s:%d (helper build 10: the Switch's messages go to the session they are addressed to; the quest session's greeting answered as the host)" % ((d.sock.getsockname()[1],) + tuple(d.server)))
         while not self.stop_flag.is_set():
             try:
                 data, addr = d.sock.recvfrom(65535)

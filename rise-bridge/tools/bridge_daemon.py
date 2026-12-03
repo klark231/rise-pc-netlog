@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import argparse, base64, os, socket, struct, sys, threading, time, zlib
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from bridge import gamemsg, hellomap, hublink, joinmsgs, lobby, wire
+from bridge import gamemsg, hellomap, hublink, joinmsgs, lobby, questmember, wire
 from bridge.station import Station
 
 CON_REQ, CON_ANS = b"SteamConReq\x00", b"SteamConAns\x00"
@@ -32,24 +32,25 @@ class Daemon:
 
     # ---- which Steam channel a Switch message goes to the game on ----------------------------------------------------
     #
-    # On PC each session is a lobby with its own Steam channel: the room's, and a quest's (CreateLobby type 3) beside
-    # it. The Switch has one session for both. Until build 9 everything the Switch sent went to the DLL without a
-    # channel ("RECV"), and the DLL gave it to the game on whichever channel the game had last sent on. Once a quest
-    # was on, the game sent on both, so the Switch's quest member info and its start notice reached the room's session
-    # about as often as the quest's: the quest's session never ran receiveQuestMemberInfo (the 2026-11-26/27 logs), and
-    # each side waited in Now Loading for the other. Now:
-    #   - control messages (01 02: hello, platform, pings) go back on the channel the game last sent control on, as the
-    #     answers they mostly are;
-    #   - member and game messages (02 01, 04 02) go on the quest's channel while a quest is on (the DLL says
-    #     "QUEST 1" / "QUEST 0"), else on the room's. Until the game has sent anything on the quest's channel its number
-    #     isn't known: they wait for it, at most 3 s, then go to the room as before.
+    # On PC each session is a lobby with its own Steam channel, the room's and a quest's beside it, and each session has
+    # its own identity: the 4 bytes every member (02 01) and game (04 02) message carries as sender and receiver. The
+    # Switch keeps one session, and everything it sends is addressed to the identity the PC's room session gave it.
+    # Build 9 sent its member and game messages to the quest's channel while a quest was on: the quest session dropped
+    # them (not its identity) and the room's never got them. 2026-12-03 21:31: the port host's member record 2 (its room)
+    # went unacknowledged for a minute, its numbered messages stalled behind it, and in the quest it had the PC as not
+    # ready; in the PC's own quest the game never used another channel, so they waited 3 s each time.
+    # Build 10: each message goes to the channel the game sends from the identity it is addressed to (the room's, in
+    # every log so far); control (01 02) back on the channel the game last sent control on, as before. The quest
+    # session's own member channel is answered here (questmember.QuestMember).
 
     def _reset_routes(self) -> None:
         self.quest_on = False
-        self.room_chan = None      # the room's channel for game messages (the last the game used outside a quest)
-        self.quest_chan = None     # the quest's (the first channel other than the room's the game uses in a quest)
+        self.room_chan = None      # the room's channel (the last the game used outside a quest)
         self.kind_chan = {}        # wire channel (01 02, 02 01, 04 02) -> the Steam channel the game last sent it on
-        self.held = []             # (time, hex) quest messages waiting for the quest's channel
+        self.id_chan = {}          # the game's identities (sender of its 02 01 / 04 02 messages) -> its Steam channel
+        self.room_id = None        # the identity of the room session (the one the Switch addresses)
+        self.quest_member = {}     # channel -> QuestMember, for a quest session's own identity
+        self.quest_chans = set()   # channels a quest session used (never taken for the room's afterwards)
         self.routed = {}           # for the log: (kind, where) -> count
 
     def _note_route(self, kind, where) -> None:
@@ -60,50 +61,49 @@ class Daemon:
             self.log("[route] Switch %s -> %s (x%d)" % (k[0], where, n))
 
     def _pc_sent_on(self, chan, payload) -> None:
-        """The game sent a message on this channel: learn the room's and the quest's channels"""
-        if chan is None:
+        """The game sent a message on this channel: learn the room's channel and which identity sends where"""
+        if chan is None or not payload:
             return
-        kind = payload[:2] if payload else None
-        if kind:
-            self.kind_chan[kind] = chan
-        if not self.quest_on:
-            if kind in (wire.MEMBER, wire.GAME, wire.CONTROL) and self.room_chan != chan:
-                self.room_chan = chan
-                self.log("[route] the room's channel: %d (%08x)" % (chan, chan & 0xFFFFFFFF))
-        elif self.quest_chan is None and chan != self.room_chan and chan != self.lobby_chan_or_none():
-            self.quest_chan = chan
-            self.log("[route] the quest's channel: %d (%08x)%s" % (chan, chan & 0xFFFFFFFF,
-                     ", %d held message(s) go there now" % len(self.held) if self.held else ""))
-            held, self.held = self.held, []
-            for _, h in held:
-                self.reply("RECVC %d %s" % (chan, h))
+        kind = payload[:2]
+        self.kind_chan[kind] = chan
+        if self.quest_on and self.room_chan is not None and chan != self.room_chan:
+            self.quest_chans.add(chan)
+        if (not self.quest_on and kind in (wire.MEMBER, wire.GAME, wire.CONTROL) and self.room_chan != chan
+                and chan not in self.quest_chans):
+            self.room_chan = chan
+            self.log("[route] the room's channel: %d (%08x)" % (chan, chan & 0xFFFFFFFF))
+        if kind in (wire.MEMBER, wire.GAME) and len(payload) >= 10:
+            ident = payload[2:6]
+            if self.id_chan.get(ident) != chan:
+                self.id_chan[ident] = chan
+                self.log("[route] the game's identity %s sends on channel %d (%08x)" % (ident.hex(), chan, chan & 0xFFFFFFFF))
+            if chan == self.room_chan and self.room_id != ident:
+                self.room_id = ident
 
-    def lobby_chan_or_none(self):
-        return getattr(self, "lobby_chan", None)
+    def _quest_member_for(self, chan, payload) -> bool:
+        """A member message of a session other than the room's (the quest's own identity): answered here, True"""
+        if chan is None or self.room_chan is None or chan == self.room_chan or payload[:2] != wire.MEMBER:
+            return False
+        if len(payload) < 10 or payload[2:6] == self.room_id:
+            return False
+        q = self.quest_member.get(chan)
+        if q is None:
+            q = questmember.QuestMember(lambda m, c=chan: self.reply("RECVC %d %s" % (c, joinmsgs.steam_wrap(m).hex())), self.log)
+            self.quest_member[chan] = q
+        q.from_pc(payload)
+        return True
 
     def _to_game_routed(self, payload: bytes) -> None:
-        """A Switch game message to the game, on the channel of the session it belongs to"""
+        """A Switch game message to the game, on the channel of the session it is addressed to"""
         hexs = joinmsgs.steam_wrap(payload).hex()
         p = wire.decode(payload)
         kind = p[:2] if p else None
-        now = time.time()
-        # (held quest messages that waited too long: the room's, as before)
-        if self.held and now - self.held[0][0] > 3.0:
-            c = self.room_chan
-            self.log("[route] the quest's channel still unknown after 3 s: %d message(s) to the room's" % len(self.held))
-            for _, h in self.held:
-                self.reply(("RECVC %d %s" % (c, h)) if c is not None else ("RECV " + h))
-            self.held = []
         if kind == wire.CONTROL:
             c = self.kind_chan.get(wire.CONTROL, self.room_chan)
             where = "control, last used"
-        elif kind in (wire.MEMBER, wire.GAME) and self.quest_on:
-            c = self.quest_chan
-            where = "quest"
-            if c is None:
-                self.held.append((now, hexs))
-                self._note_route(kind, "held for the quest")
-                return
+        elif kind in (wire.MEMBER, wire.GAME) and len(p) >= 10 and p[6:10] in self.id_chan:
+            c = self.id_chan[p[6:10]]
+            where = "room" if c == self.room_chan else "its addressee's channel %08x" % (c & 0xFFFFFFFF)
         else:
             c = self.room_chan
             where = "room"
@@ -202,6 +202,8 @@ class Daemon:
                     pc.tick()
                     for q in list(self.pc_quest.values()):
                         q.tick()
+                    for q in list(self.quest_member.values()):
+                        q.tick()
                 except Exception as e:
                     self.log("lobby keep-alive: %s" % e)
         threading.Thread(target=ticks, daemon=True).start()
@@ -250,6 +252,8 @@ class Daemon:
             if self.pc_lobby:
                 self._pc_lobby_for(chan).from_pc(p)
             return
+        if p is not None and self._quest_member_for(chan, p):
+            return
         self.log("game -> Switch host: %d bytes" % (len(game) if game else 0))
         if game:
             self._dump("pc>sw", game)
@@ -281,17 +285,13 @@ class Daemon:
                 self.reply("ERR %s" % e)
         elif cmd == "JOIN":
             threading.Thread(target=self.join, args=(int(arg),), daemon=True).start()
-        elif cmd == "QUEST":      # the DLL: a quest lobby made or joined ("1"), or left ("0")
+        elif cmd == "QUEST":      # the DLL: a quest lobby made or joined ("1"), or left ("0"); for the log now
             on = arg.strip() == "1"
             if on != self.quest_on:
-                self.log("[route] quest %s" % ("on: the Switch's member and game messages go on the quest's channel"
-                                              if on else "over: back to the room's channel"))
+                self.log("[route] quest %s" % ("on (the Switch's messages still go where they are addressed)" if on else "over"))
             self.quest_on = on
             if not on:
-                self.quest_chan = None
-                held, self.held = self.held, []
-                for _, h in held:
-                    self.reply(("RECVC %d %s" % (self.room_chan, h)) if self.room_chan is not None else ("RECV " + h))
+                self.quest_member = {}
         elif cmd == "LOG":
             self.log("[dll] " + arg)           # the DLL's own log lines (rise_netlog.txt isn't always complete)
         elif cmd == "SEND":

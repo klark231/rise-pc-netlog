@@ -187,3 +187,20 @@ messages wait, 3 s at most. The DLL swaps the host's hello on the per-channel pa
 
 In the helper's log: `[route] quest on`, `[route] the quest's channel: …`, `[route] Switch 0201 -> quest`. If it
 says `the quest's channel still unknown after 3 s`, the game never used a separate channel for the quest: send that log.
+
+## 2026-12-03: messages go to the session they are addressed to (helper build 10)
+
+Build 9 made it worse: the 21:30-21:35 logs (port hosting, then the PC hosting) show why. Every member (`02 01`) and
+game (`04 02`) message carries its sender's and receiver's identity, and on PC each session has its own: room
+`8cd6884d`, quest `26d2a82e`. The Switch has one session and addresses everything to the room identity.
+- Port's quest: its member record 2 (the room, 85 bytes) went to the quest's channel. The quest session dropped it (not
+  its identity), the room session never acknowledged it, and the port resent it for a minute with everything numbered
+  after it stuck behind; the port had the PC as not ready and went alone. The PC's quest session meanwhile sent its own
+  greeting (record 1) 115 times; nothing answered it.
+- PC's quest: the game never used another channel (quest traffic stayed on the room's session), so each Switch
+  message waited 3 s for a quest channel that never came.
+
+Now the helper sends each message to the channel the game sends from the identity it is addressed to (the room's, in
+every log so far), control as before, nothing held. The quest session's own member channel is answered by the helper
+as the host (`bridge/questmember.py`): its greeting acknowledged, the host's record 1 sent; its other records are kept
+and logged. In the helper's log: `[route] the game's identity … sends on channel …`, `[quest member] …`.
