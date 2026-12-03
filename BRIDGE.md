@@ -170,3 +170,20 @@ receiveQuestMemberInfo for it. Likely cause: in the quest lobby the DLL gave the
 PC's own 0, so the game could not tell the sender from itself. Change: in a quest the PC made, the Switch host is
 Index 1 there (the PC stays 0). The old "read back 0 once, then the room slot" trick is gone.
 getMyQuestIndex/getQuestHostIndex return System.Nullable<System.Int32> (8 bytes), not an int.
+
+## 2026-12-03: quests stuck in Now Loading (build 9)
+
+On PC a quest is a session of its own, with its own Steam channel beside the room's; the Switch keeps one session. The
+helper sent everything from the Switch to the DLL without a channel ("RECV"), and the DLL gave it to the game on
+whichever channel the game had last sent on. Once a quest was on the game sent on both, so the Switch's quest member
+info and its quest start reached the room's session about half the time. That's the "reached the Steam layer, but
+receiveQuestMemberInfo never ran" of the 11-26/27 logs, in both directions.
+
+Now the DLL tells the helper when a quest lobby is made or joined (`QUEST 1`) and left (`QUEST 0`), and the helper
+sends each Switch message on the channel of the session it belongs to: control (`01 02`) back on the channel the game
+last sent control on; member and game messages (`02 01`, `04 02`) on the quest's channel while a quest is on, else the
+room's. The quest's channel is the first one other than the room's the game uses during the quest; until then those
+messages wait, 3 s at most. The DLL swaps the host's hello on the per-channel path too.
+
+In the helper's log: `[route] quest on`, `[route] the quest's channel: …`, `[route] Switch 0201 -> quest`. If it
+says `the quest's channel still unknown after 3 s`, the game never used a separate channel for the quest: send that log.

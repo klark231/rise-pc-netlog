@@ -304,7 +304,8 @@ void start() {
     g_daemon.sin_port = htons(39600);
     inet_pton(AF_INET, "127.0.0.1", &g_daemon.sin_addr);
     L("bridge mode: the daemon is expected on 127.0.0.1:39600");
-    L("build 8 (a lobby per channel; quest: room data for a joined Switch quest, member entered + member order for the PC's quest): manual-dispatch call results, CSteamID returned through a hidden pointer, member and leave logging, hello swap, quest lobby Index read once as set then its room slot, this log also sent to the helper");
+    L("build 9 (the Switch's messages on the channel of the session they belong to: quest traffic on the quest lobby's channel while a quest is on; "
+      "before: on whichever channel the game last sent on, so a quest's member info and start notice often reached the room's session). Build 8 (a lobby per channel; quest: room data for a joined Switch quest, member entered + member order for the PC's quest): manual-dispatch call results, CSteamID returned through a hidden pointer, member and leave logging, hello swap, quest lobby Index read once as set then its room slot, this log also sent to the helper");
     g_calibrate = GetFileAttributesA(game_file("rise_bridge_calibrate.txt").c_str()) != INVALID_FILE_ATTRIBUTES;
     if (FILE* f = fopen(game_file("rise_hello.txt").c_str(), "r")) {
         char hex[64] = {};
@@ -416,6 +417,7 @@ uint64_t join(uint64_t lobby) {
     if (lobby == kQuestLobby) {  // the quest of the room the PC is in: already in its session
         L("JoinLobby: the quest lobby, in the Switch session already");
         if (!g_quest_owner) g_quest_owner = host_id();
+        to_daemon("QUEST 1");  // (the helper sends the Switch's quest traffic on the quest's channel from now on)
         // 2026-11-26 15:29 log: joining the phone's quest, every GetLobbyData (OwnerId, IsEnableAuth, SlotTotalUse, ...)
         // came back "" (g_quest_data is only what the game itself sets on a lobby it made), while the room join got real
         // values and went on to read the host's Index, BeginAuthSession and set its own Index. The quest lobby stands for
@@ -437,6 +439,7 @@ void leave(uint64_t lobby) {
         L("LeaveLobby: the quest lobby (the PC stays in the Switch session)");
         g_quest_owner = 0;
         g_quest_data.clear();
+        to_daemon("QUEST 0");
         return;
     }
     L("LeaveLobby: telling the daemon");
@@ -491,6 +494,7 @@ uint64_t create_quest_lobby() {
     }
     L("CreateLobby for a quest in a Switch room: lobby %llx, in the Switch session (no Steam lobby)",
       static_cast<unsigned long long>(kQuestLobby));
+    to_daemon("QUEST 1");
     return handle;
 }
 
@@ -599,6 +603,11 @@ int receive(int channel, void** out, int max) {
         while (n < max && !lc->second.empty()) {
             auto d = std::move(lc->second.front());
             lc->second.pop_front();
+            // (the Switch host's messages come by channel now too: its hello is swapped here as on the old path)
+            if (!g_calibrate && g_have_hello && is_hello_message(d.data(), d.size())) {
+                memcpy(d.data() + 6, g_hello, 15);
+                L("the Switch host's hello replaced with the one this game expects (channel %d)", channel);
+            }
             auto* m = new NetMessage{};
             m->data = new uint8_t[d.size() ? d.size() : 1];
             memcpy(m->data, d.data(), d.size());

@@ -17,6 +17,7 @@ class Daemon:
         self.hubs = []
         self.link = self.station = None
         self.pc_lobby = self.sw_lobby = None
+        self._reset_routes()
         here = os.path.dirname(os.path.abspath(__file__))
         self.hello_map = hellomap.find(os.getcwd(), os.path.join(here, ".."), here, os.path.dirname(os.path.abspath(sys.argv[0])))
         self.log("hello map: %s" % ("loaded" if self.hello_map else "none"))
@@ -28,6 +29,86 @@ class Daemon:
             open(self._dump_path, "w").close()
         except OSError:
             self._dump_path = None
+
+    # ---- which Steam channel a Switch message goes to the game on ----------------------------------------------------
+    #
+    # On PC each session is a lobby with its own Steam channel: the room's, and a quest's (CreateLobby type 3) beside
+    # it. The Switch has one session for both. Until build 9 everything the Switch sent went to the DLL without a
+    # channel ("RECV"), and the DLL gave it to the game on whichever channel the game had last sent on. Once a quest
+    # was on, the game sent on both, so the Switch's quest member info and its start notice reached the room's session
+    # about as often as the quest's: the quest's session never ran receiveQuestMemberInfo (the 2026-11-26/27 logs), and
+    # each side waited in Now Loading for the other. Now:
+    #   - control messages (01 02: hello, platform, pings) go back on the channel the game last sent control on, as the
+    #     answers they mostly are;
+    #   - member and game messages (02 01, 04 02) go on the quest's channel while a quest is on (the DLL says
+    #     "QUEST 1" / "QUEST 0"), else on the room's. Until the game has sent anything on the quest's channel its number
+    #     isn't known: they wait for it, at most 3 s, then go to the room as before.
+
+    def _reset_routes(self) -> None:
+        self.quest_on = False
+        self.room_chan = None      # the room's channel for game messages (the last the game used outside a quest)
+        self.quest_chan = None     # the quest's (the first channel other than the room's the game uses in a quest)
+        self.kind_chan = {}        # wire channel (01 02, 02 01, 04 02) -> the Steam channel the game last sent it on
+        self.held = []             # (time, hex) quest messages waiting for the quest's channel
+        self.routed = {}           # for the log: (kind, where) -> count
+
+    def _note_route(self, kind, where) -> None:
+        k = (kind.hex() if kind else "?", where)
+        n = self.routed.get(k, 0) + 1
+        self.routed[k] = n
+        if n in (1, 10, 100) or n % 1000 == 0:
+            self.log("[route] Switch %s -> %s (x%d)" % (k[0], where, n))
+
+    def _pc_sent_on(self, chan, payload) -> None:
+        """The game sent a message on this channel: learn the room's and the quest's channels"""
+        if chan is None:
+            return
+        kind = payload[:2] if payload else None
+        if kind:
+            self.kind_chan[kind] = chan
+        if not self.quest_on:
+            if kind in (wire.MEMBER, wire.GAME, wire.CONTROL) and self.room_chan != chan:
+                self.room_chan = chan
+                self.log("[route] the room's channel: %d (%08x)" % (chan, chan & 0xFFFFFFFF))
+        elif self.quest_chan is None and chan != self.room_chan and chan != self.lobby_chan_or_none():
+            self.quest_chan = chan
+            self.log("[route] the quest's channel: %d (%08x)%s" % (chan, chan & 0xFFFFFFFF,
+                     ", %d held message(s) go there now" % len(self.held) if self.held else ""))
+            held, self.held = self.held, []
+            for _, h in held:
+                self.reply("RECVC %d %s" % (chan, h))
+
+    def lobby_chan_or_none(self):
+        return getattr(self, "lobby_chan", None)
+
+    def _to_game_routed(self, payload: bytes) -> None:
+        """A Switch game message to the game, on the channel of the session it belongs to"""
+        hexs = joinmsgs.steam_wrap(payload).hex()
+        p = wire.decode(payload)
+        kind = p[:2] if p else None
+        now = time.time()
+        # (held quest messages that waited too long: the room's, as before)
+        if self.held and now - self.held[0][0] > 3.0:
+            c = self.room_chan
+            self.log("[route] the quest's channel still unknown after 3 s: %d message(s) to the room's" % len(self.held))
+            for _, h in self.held:
+                self.reply(("RECVC %d %s" % (c, h)) if c is not None else ("RECV " + h))
+            self.held = []
+        if kind == wire.CONTROL:
+            c = self.kind_chan.get(wire.CONTROL, self.room_chan)
+            where = "control, last used"
+        elif kind in (wire.MEMBER, wire.GAME) and self.quest_on:
+            c = self.quest_chan
+            where = "quest"
+            if c is None:
+                self.held.append((now, hexs))
+                self._note_route(kind, "held for the quest")
+                return
+        else:
+            c = self.room_chan
+            where = "room"
+        self._note_route(kind, where)
+        self.reply(("RECVC %d %s" % (c, hexs)) if c is not None else ("RECV " + hexs))
 
     def _dump(self, direction: str, data: bytes) -> None:
         """direction: "pc>sw" (what the game sent) or "sw>pc" (what the Switch host sent), the message as it arrived, before
@@ -138,7 +219,7 @@ class Daemon:
             self.log("the host's platform message made the way a PC sends it, same identity %s"
                      % gamemsg.identity(fixed).hex())
             payload = fixed
-        self.reply("RECV " + joinmsgs.steam_wrap(payload).hex())
+        self._to_game_routed(payload)
 
     def _pc_lobby_for(self, chan):
         """The lobby that talks to the game on this Steam channel: the room's for the first channel a lobby message comes
@@ -164,6 +245,7 @@ class Daemon:
             
         game = joinmsgs.steam_unwrap(data)
         p = wire.decode(game) if game else None
+        self._pc_sent_on(chan, p)  # (a quest lobby's first message is often what tells the quest's channel)
         if p is not None and p[:2] == wire.LOBBY:
             if self.pc_lobby:
                 self._pc_lobby_for(chan).from_pc(p)
@@ -199,6 +281,17 @@ class Daemon:
                 self.reply("ERR %s" % e)
         elif cmd == "JOIN":
             threading.Thread(target=self.join, args=(int(arg),), daemon=True).start()
+        elif cmd == "QUEST":      # the DLL: a quest lobby made or joined ("1"), or left ("0")
+            on = arg.strip() == "1"
+            if on != self.quest_on:
+                self.log("[route] quest %s" % ("on: the Switch's member and game messages go on the quest's channel"
+                                              if on else "over: back to the room's channel"))
+            self.quest_on = on
+            if not on:
+                self.quest_chan = None
+                held, self.held = self.held, []
+                for _, h in held:
+                    self.reply(("RECVC %d %s" % (self.room_chan, h)) if self.room_chan is not None else ("RECV " + h))
         elif cmd == "LOG":
             self.log("[dll] " + arg)           # the DLL's own log lines (rise_netlog.txt isn't always complete)
         elif cmd == "SEND":
@@ -215,6 +308,7 @@ class Daemon:
             self.link = self.station = None
             self.pc_lobby = self.sw_lobby = None
             self.pc_quest, self.lobby_chan = {}, None
+            self._reset_routes()
 
     def run(self) -> None:
         self.log("bridge daemon on 127.0.0.1:%d" % self.sock.getsockname()[1])
