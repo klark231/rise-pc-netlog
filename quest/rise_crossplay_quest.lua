@@ -302,8 +302,11 @@ local lm_type = sdk.find_type_definition("snow.LobbyManager")
 local qtd = sdk.find_type_definition("snow.LobbyManager.QuestMemberInfo")
 if not (lm_type and qtd) then say("qmi: types not found") return end
 local off = false
-pcall(function() local f = io.open("rise_no_qmi.txt", "r") if f then f:close() off = true end end)
-if off then say("qmi: off (rise_no_qmi.txt)") return end
+-- Off by default since helper build 10: the PC now gets the host's quest member info itself (receiveQuestMemberList
+-- and funcOnGoQuest ran, 2026-12-03 22:21), and this overwrote it. rise_qmi.txt in the game folder turns it back on.
+off = true
+pcall(function() local f = io.open("rise_qmi.txt", "r") if f then f:close() off = false end end)
+if off then say("qmi: off (on with rise_qmi.txt)") return end
 for _, f in ipairs(try(qtd.get_fields, qtd) or {}) do
     local ft = try(f.get_type, f)
     say("qmi field " .. tostring(try(f.get_name, f)) .. " : " .. tostring(ft and try(ft.get_full_name, ft)))
@@ -407,7 +410,9 @@ local function fill()
             say("qmi: no array for " .. fname)
         end
     end
-    for i = 0, 3 do try(qa.call, qa, "set_Item", i, n) end
+    for i = 0, 3 do
+        if try(qa.call, qa, "get_Item", i) == nil then try(qa.call, qa, "set_Item", i, n) end  -- (only empty slots)
+    end
     dump_obj("made", n)
     say("qmi: _questMemberInfo now " .. tostring(try(function() local out = {} for i = 0, 3 do local e = try(qa.call, qa, "get_Item", i) out[#out+1] = e and "obj" or "nil" end return table.concat(out, " ") end)))
 end

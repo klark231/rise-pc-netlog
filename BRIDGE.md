@@ -204,3 +204,19 @@ Now the helper sends each message to the channel the game sends from the identit
 every log so far), control as before, nothing held. The quest session's own member channel is answered by the helper
 as the host (`bridge/questmember.py`): its greeting acknowledged, the host's record 1 sent; its other records are kept
 and logged. In the helper's log: `[route] the game's identity … sends on channel …`, `[quest member] …`.
+
+## 2026-12-03 22:21-22:30: past the member list, stuck loading (helper build 11)
+
+Build 10 worked as meant: the port's member record was acknowledged at once, and the PC ran `receiveQuestMemberList`
+and `funcOnGoQuest` in a port-hosted quest for the first time; in its own quest it got to `tryNotifyStartQuestToGuest`.
+- Port's quest: the PC's quest session then sent its game messages (`04 02`, up to 419 bytes: the quest's loading) from
+  its own identity (`32e2e5ab`). The port knows the PC by its room identity only and dropped them, and the quest
+  session never got the host's game messages, which the port addresses to the room identity. Both waited.
+  Now the quest session's game messages go to the Switch as from the room identity, and while a quest session is open
+  each of the host's game messages to the room identity goes to it too, addressed to it. Log: `[quest copy] …`.
+- The quest lua's `qmi` experiment (filling `_questMemberInfo` after `funcOnGoQuest`, from when the PC never got the
+  host's) overwrote all four slots, real ones included. Now off unless `rise_qmi.txt` is in the game folder, and it
+  only fills empty slots.
+- The PC's own quest still leaves the port in Now Loading: the port got the PC's member list with only slot 0 joined
+  and itself as slot 0. A PC quest numbers its members from its own lobby (the PC 0, the Switch 1); the Switch has one
+  session, numbered as the room (the port 0, the PC 1). Not solved yet: host quests on the port for now.

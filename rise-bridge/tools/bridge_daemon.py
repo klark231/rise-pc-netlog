@@ -51,6 +51,9 @@ class Daemon:
         self.room_id = None        # the identity of the room session (the one the Switch addresses)
         self.quest_member = {}     # channel -> QuestMember, for a quest session's own identity
         self.quest_chans = set()   # channels a quest session used (never taken for the room's afterwards)
+        self.quest_id = None       # the quest session's own identity (the PC joined a Switch quest), and its channel
+        self.quest_id_chan = None
+        self.copied = {}           # for the log: kind of quest-identity rewriting -> count
         self.routed = {}           # for the log: (kind, where) -> count
 
     def _note_route(self, kind, where) -> None:
@@ -86,12 +89,23 @@ class Daemon:
             return False
         if len(payload) < 10 or payload[2:6] == self.room_id:
             return False
+        if self.quest_id != payload[2:6]:
+            self.quest_id, self.quest_id_chan = payload[2:6], chan
+            self.log("[quest copy] the quest session's identity %s on channel %08x: its game messages go to the Switch as "
+                     "the room's %s, and the Switch's game messages go to it too" % (payload[2:6].hex(), chan & 0xFFFFFFFF,
+                                                                                    self.room_id.hex() if self.room_id else "?"))
         q = self.quest_member.get(chan)
         if q is None:
             q = questmember.QuestMember(lambda m, c=chan: self.reply("RECVC %d %s" % (c, joinmsgs.steam_wrap(m).hex())), self.log)
             self.quest_member[chan] = q
         q.from_pc(payload)
         return True
+
+    def _note_copy(self, what) -> None:
+        n = self.copied.get(what, 0) + 1
+        self.copied[what] = n
+        if n in (1, 10, 100) or n % 1000 == 0:
+            self.log("[quest copy] %s (x%d)" % (what, n))
 
     def _to_game_routed(self, payload: bytes) -> None:
         """A Switch game message to the game, on the channel of the session it is addressed to"""
@@ -109,6 +123,15 @@ class Daemon:
             where = "room"
         self._note_route(kind, where)
         self.reply(("RECVC %d %s" % (c, hexs)) if c is not None else ("RECV " + hexs))
+        # The PC in a Switch quest: its quest session (an identity of its own, on the quest's channel) loads the quest
+        # from the host's game messages, which the Switch addresses to the room identity (it has one session). A copy
+        # goes to the quest session, addressed to it (2026-12-03 22:21: without it the quest session never heard the
+        # host, the PC sat in Now Loading and the port waited for it).
+        if (kind == wire.GAME and self.quest_on and self.quest_id and self.quest_id_chan is not None and len(p) >= 10
+                and p[6:10] == self.room_id):
+            q = wire.encode(p[:6] + self.quest_id + p[10:])
+            self.reply("RECVC %d %s" % (self.quest_id_chan, joinmsgs.steam_wrap(q).hex()))
+            self._note_copy("the host's game message copied to the quest session")
 
     def _dump(self, direction: str, data: bytes) -> None:
         """direction: "pc>sw" (what the game sent) or "sw>pc" (what the Switch host sent), the message as it arrived, before
@@ -254,6 +277,12 @@ class Daemon:
             return
         if p is not None and self._quest_member_for(chan, p):
             return
+        # The quest session's own game messages: the Switch knows the PC by its room identity only
+        if (p is not None and p[:2] == wire.GAME and len(p) >= 10 and self.quest_id and p[2:6] == self.quest_id
+                and self.room_id):
+            p = p[:2] + self.room_id + p[6:]
+            game = wire.encode(p)
+            self._note_copy("the quest session's game message sent as from the room identity")
         self.log("game -> Switch host: %d bytes" % (len(game) if game else 0))
         if game:
             self._dump("pc>sw", game)
@@ -292,6 +321,7 @@ class Daemon:
             self.quest_on = on
             if not on:
                 self.quest_member = {}
+                self.quest_id = self.quest_id_chan = None
         elif cmd == "LOG":
             self.log("[dll] " + arg)           # the DLL's own log lines (rise_netlog.txt isn't always complete)
         elif cmd == "SEND":
